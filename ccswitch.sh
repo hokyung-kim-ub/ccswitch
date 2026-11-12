@@ -839,15 +839,15 @@ write_credentials() {
 
     case "$platform" in
         macos)
-            # Claude Code 와 같은 규칙: 키체인을 쓸 수 있으면 키체인, 잠겨 있으면(ssh) 파일.
-            # 같은 토큰을 두 저장소에 다 넣으면 한쪽이 갱신(회전)될 때 다른 쪽이 무효가 된다.
+            # macOS 에서는 키체인에만 쓴다. 키체인이 잠겨 있으면(ssh·Aqua 밖) 파일로 폴백하지 않고
+            # 실패로 끝낸다 — 예전엔 <풀>/.credentials.json 에 평문으로 썼는데, 그 파일이 남으면
+            # 이후 전환이 먹지 않았다(2026-11-13 사용자 지시).
+            # 호출한 쪽은 set -e 로 여기서 멈추므로 .claude.json 만 바뀌는 반쪽 전환도 생기지 않는다.
             local dir
             dir=$(pool_dir)
             if ! security add-generic-password -U -s "$(dir_keychain_service "$dir")" -a "$USER" -w "$credentials" 2>/dev/null; then
-                echo "  키체인이 잠겨 있어 $dir/.credentials.json 에 씀" >&2
-                mkdir -p "$dir"
-                printf '%s' "$credentials" > "$dir/.credentials.json"
-                chmod 600 "$dir/.credentials.json"
+                echo "$(date '+%F %T') 오류: 키체인에 쓰지 못해 전환을 멈춤($dir) — 파일에는 쓰지 않는다. 키체인이 잠긴 세션(ssh 등)에서 돌았는지 확인" >&2
+                return 1
             fi
             ;;
         linux|wsl)
