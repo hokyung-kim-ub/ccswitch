@@ -211,6 +211,29 @@ is_expiring_candidate() {
     (( seven_rem <= EXPIRING_MAX_HOURS * 3600 ))
 }
 
+# 5h 제한이 있는 계정이 하나도 없는 판(stdin = gather_all_usage 의 row 들). 이때는
+# 7d 리셋이 가장 이른 계정부터 쓴다(EDF) — 리셋되면 남은 주간 여유가 그냥 사라지므로,
+# 마감이 이른 순서대로 소진해야 버리는 양이 가장 적다. adjusted 최저(healthy)로 고르면
+# 리셋까지 1d15h 남은 77% 계정을 두고 5d15h 남은 71% 계정에 머문다(2026-11-12).
+# 전환 불가(nobackup)·조회 실패(unavailable) row 는 판단에서 뺀다.
+all_no_five_hour_rows() {
+    /usr/bin/awk -F$'\x1f' '$1 != "" && $7 != "nobackup" && $7 != "unavailable" {
+        n++; if ($3 ~ /^[0-9]+$/) limited = 1
+    } END { exit !(n > 0 && !limited) }'
+}
+
+# 같은 판단을 캐시만으로(tick 의 7d fast-path 용, API 0회): 이 풀이 고를 수 있는
+# 계정 모두에 「5h 제한 없음」 기록이 있다. $1 = 지금 계정(늘 포함).
+all_no_five_hour_accounts() {
+    local n e any=0
+    while read -r n e; do
+        [[ "$n" == "$1" ]] || pool_eligible "$n" || continue
+        has_no_five_hour "$n" "$e" || return 1
+        any=1
+    done < <(jq -r '.accounts | to_entries[] | "\(.key) \(.value.email // "")"' "$SEQUENCE_FILE" 2>/dev/null)
+    (( any ))
+}
+
 # Fable 우선 모드. 기본은 꺼짐 — 켜지 않으면 ccswitch 는 예전처럼
 # adjusted(전체 사용량)만 보고 고른다. Fable 을 주력으로 쓰는 사람만
 # 켜면 되고, 그 외 사용자의 동작은 이 플래그가 꺼져 있는 한 바뀌지 않는다.
@@ -1597,6 +1620,11 @@ pick_from_usage_data() {
     local maxed_noextra_num="" maxed_noextra_score="" maxed_noextra_back=""
     local blocked_num="" blocked_score=""
     local num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc
+    # 5h 제한 없는 판의 EDF 수집기 — 7d 리셋이 가장 이른 계정. handicap 은 위
+    # blocked-handicap 에서 상한으로만 작동한다(raw+handicap >= 100 이면 후보가 아님).
+    local data edf_mode=0 edf_num="" edf_rem="" edf_score=""
+    data=$(cat)
+    all_no_five_hour_rows <<<"$data" && edf_mode=1
     # Fable 우선 선택용 수집기. healthy tier 안에서 "Fable 여유 있는 계정" 을
     # 별도로 모아, 있으면 그쪽을 먼저 쓴다. 전부 소진(100%)되면 기존 로직대로.
     local fable_num="" fable_score="" fable_rem=""
@@ -1653,12 +1681,12 @@ pick_from_usage_data() {
         # near — that would let an account at raw=80+handicap=30 (=110,
         # should be blocked) slip through with a 2h-to-reset bonus of
         # 46 lowering adjusted to 64.
-        local raw_max_p
-        if [[ "$five" =~ ^[0-9]+$ ]] && [[ "$seven" =~ ^[0-9]+$ ]]; then
-            if (( five > seven )); then raw_max_p=$five; else raw_max_p=$seven; fi
-        else
-            raw_max_p=0
-        fi
+        # 숫자인 창만 본다. 둘 다 숫자일 때만 셌더니 5h 제한 없는 계정(5h 「-」)은
+        # raw 가 0 이 되어 handicap 상한이 걸리지 않았다 — 7d 77% + handicap 30 도
+        # 후보로 남았다(2026-11-12, EDF 시험에서 발견).
+        local raw_max_p=0
+        [[ "$five" =~ ^[0-9]+$ ]] && raw_max_p=$five
+        [[ "$seven" =~ ^[0-9]+$ ]] && (( seven > raw_max_p )) && raw_max_p=$seven
         local raw_with_handicap=$(( raw_max_p + handicap ))
         if (( has_handicap )) && (( raw_with_handicap >= 100 )); then
             why_acct "$num" "blocked-handicap: raw ${raw_max_p}% + handicap ${handicap} = ${raw_with_handicap} >= 100 (최후 수단)"
@@ -1731,6 +1759,14 @@ pick_from_usage_data() {
             elif (( adjusted == healthy_score && seven_rem_norm < healthy_rem )); then
                 healthy_num="$num"; healthy_score="$adjusted"; healthy_rem="$seven_rem_norm"
             fi
+            if (( edf_mode )); then
+                why_acct "$num" "edf 후보: 7d ${seven}%, 리셋까지 $(format_back_in "$seven_rem_norm")"
+                if [[ -z "$edf_num" ]] \
+                   || (( seven_rem_norm < edf_rem )) \
+                   || (( seven_rem_norm == edf_rem && adjusted < edf_score )); then
+                    edf_num="$num"; edf_rem="$seven_rem_norm"; edf_score="$adjusted"
+                fi
+            fi
             # 리셋이 임박한데 여유가 남은 계정. 가장 임박한 것부터,
             # 동률이면 adjusted 낮은 쪽.
             if is_expiring_candidate "$seven" "$seven_rem"; then
@@ -1794,7 +1830,7 @@ pick_from_usage_data() {
                 maxed_noextra_num="$num"; maxed_noextra_score="$adjusted"; maxed_noextra_back="$back"
             fi
         fi
-    done
+    done <<<"$data"
     if [[ -n "$stale_num" ]]; then
         why "→ 선택: Account-$stale_num (tier=stale — 토큰 갱신 우선)"
         echo "$stale_num"
@@ -1811,6 +1847,9 @@ pick_from_usage_data() {
         why "→ 선택: Account-$cold_num (tier=cold — 5h 클럭 시작)"
         # ── 여기부터 Fable 소진/미지원 그룹 ───────────────────────────
         echo "$cold_num"
+    elif [[ -n "$edf_num" ]]; then
+        why "→ 선택: Account-$edf_num (tier=edf — 5h 제한 없는 판, 7d 리셋이 가장 이름: $(format_back_in "$edf_rem") 뒤)"
+        echo "$edf_num"
     elif [[ -n "$expiring_num" ]]; then
         why "→ 선택: Account-$expiring_num (tier=expiring — 7d 리셋까지 $(( expiring_rem / 3600 ))h, 여유 남음)"
         echo "$expiring_num"
@@ -2374,6 +2413,15 @@ cmd_tick_pool() {
         (( nseven_reset > 0 )) || continue
         since=$(( now_s - nseven_reset ))
         if (( since >= 0 && since < reset_window )); then
+            # 5h 제한 없는 판은 7d 리셋이 이른 계정부터 쓴다(EDF) — 방금 리셋된 계정은
+            # 리셋이 가장 늦은 계정이 됐으니 옮기지 않는다. 옮기면 정기 sweep 이 다시
+            # 리셋 임박 계정으로 되돌려 한 번 오간다. 지금 계정이 포화(또는 조회 실패)면
+            # 예전처럼 옮긴다 — 다 막힌 판에서는 방금 리셋된 계정이 유일한 출구다.
+            if [[ "${seven:-}" =~ ^[0-9]+$ ]] && ! is_saturated "${five:-}" "$seven" \
+               && all_no_five_hour_accounts "$current"; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] Account-$n 7d window just reset — no account has a 5h limit, so it goes to the back of the reset order; not switching."
+                continue
+            fi
             local nemail
             nemail=$(jq -r --arg n "$n" '.accounts[$n].email // ""' "$SEQUENCE_FILE")
             if ! account_has_backup "$n" "$nemail"; then
@@ -2498,6 +2546,9 @@ cmd_switch_lowest() {
     tgt_seven=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$target" '$1==n{print $4}')
     tgt_seven_rem=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$target" '$1==n{print $9}')
     is_expiring_candidate "$tgt_seven" "$tgt_seven_rem" && expiring_bypass=1
+    # 5h 제한 없는 판(EDF)도 같은 이유로 우회한다 — 근거가 adjusted 가 아니라 리셋
+    # 순서다. 리셋된 계정은 맨 뒤로 가므로 순서가 바뀌지 않아 세션이 오가지 않는다.
+    all_no_five_hour_rows <<<"$data" && expiring_bypass=1
     if (( cur_saturated == 0 )) && (( expiring_bypass == 0 )) \
        && [[ "$current_status" == "ok" && "$target_status_pre" == "ok" \
           && "$current_adj" =~ ^[0-9]+$ && "$target_adj" =~ ^[0-9]+$ ]]; then
@@ -2527,6 +2578,8 @@ cmd_switch_lowest() {
         echo "Decision: rotating to stale Account-$target (idle ≥1h, token expired — switching so Claude Code refreshes it)."
     elif is_cold_candidate "$target_five" "$target_five_rem" "$target_seven" "$target_status"; then
         echo "Decision: warming up cold Account-$target (5h window untouched — touching now starts the clock for a future reset)."
+    elif all_no_five_hour_rows <<<"$data" && ! is_saturated "$target_five" "$target_seven"; then
+        echo "Decision: using Account-$target first — no account has a 5h limit, and its weekly window resets soonest (in $(format_back_in "$(( target_seven_rem > 0 ? target_seven_rem : 999999999 ))"), 7d ${target_seven}%)."
     elif is_expiring_candidate "$target_seven" "$target_seven_rem"; then
         echo "Decision: using Account-$target before its weekly window resets in $(( target_seven_rem / 3600 ))h (7d ${target_seven}% — the rest would be wasted)."
     elif is_saturated "$target_five" "$target_seven"; then
@@ -2787,6 +2840,7 @@ predict_next_target_core() {
         # 어긋나면 표의 "Next target" 을 믿을 수 없게 된다.
         local expiring_bypass_p=0
         is_expiring_candidate "$target_seven" "$target_seven_rem" && expiring_bypass_p=1
+        all_no_five_hour_rows <<<"$data" && expiring_bypass_p=1
         if (( cur_sat_p == 0 )) && (( expiring_bypass_p == 0 )) \
            && [[ "$current_status_p" == "ok" && "$target_status" == "ok" \
               && "$current_adj_p" =~ ^[0-9]+$ && "$target_adj_p" =~ ^[0-9]+$ ]]; then
@@ -2812,6 +2866,8 @@ predict_next_target_core() {
             echo "Next target: Account-$target (stale-token refresh)"
         elif is_cold_candidate "$target_five" "$target_five_rem" "$target_seven" "$target_status"; then
             echo "Next target: Account-$target (cold-warmup — 5h window untouched${fable_note})"
+        elif all_no_five_hour_rows <<<"$data" && ! is_saturated "$target_five" "$target_seven"; then
+            echo "Next target: Account-$target (earliest 7d reset — in $(format_back_in "$(( target_seven_rem > 0 ? target_seven_rem : 999999999 ))"), ${target_seven}% used${fable_note})"
         elif is_expiring_candidate "$target_seven" "$target_seven_rem"; then
             echo "Next target: Account-$target (expiring — 7d resets in $(( target_seven_rem / 3600 ))h, ${target_seven}% used${fable_note})"
         elif is_saturated "$target_five" "$target_seven"; then
