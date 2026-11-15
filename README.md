@@ -141,6 +141,8 @@ urgency_bonus = max(0, 48 − binding_window_hours_until_reset)   # 48h 램프
 - `urgency_bonus` 는 **handicap > 0 일 때는 적용되지 않음** — "덜 써라" 와 "임박했으니 써라" 가 서로 상쇄되는 걸 막기 위함.
 - **Fable** 은 `adjusted` 에 섞지 않는다. Anthropic API 의 `limits[]` 안에 `kind:"weekly_scoped"`, `scope.model.display_name:"Fable"` 로 별도 주간 한도가 오며, picker 는 이를 **tier 우선순위**로만 쓴다. Fable 한도가 없는 계정은 `-1`(미지원)로 저장해 `0%`(여유 만땅)와 구분한다.
 - `blocked-handicap` 판정은 **raw** `max + handicap >= 100` 기준 (urgency 보정 전). 임박 reset 보너스로 차단을 우회하는 것 방지.
+- **handicap 은 상한으로 지킨다** — tick 이 매분 현재 계정을 보고 `raw + handicap >= 100` 이면 바로 다른 계정으로 옮긴다(handicap 20 = 80% 에서 멈춤). 다른 계정이 전부 포화여도 상한 넘은 계정에 머물지 않는다 — 그 몫은 남겨 둔다(같이 쓰는 Claude 채팅 등). 단, 맥 바깥에서 쓴 양(채팅 자체)은 막을 수 없다.
+- handicap 은 **맥마다** `sequence.json` 에 저장된다. 같은 계정을 여러 맥에서 쓰면 맥마다 같은 값을 걸어야 한다.
 
 ### Fable 우선 모드 (선택, 기본 off)
 

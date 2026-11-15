@@ -107,6 +107,18 @@ is_saturated() {
     return 1
 }
 
+# handicap 상한: handicap 이 있는 계정은 raw(숫자인 창의 max) + handicap >= 100 이면
+# 더 쓰지 않는다 — 그 계정에 남겨 둘 몫이다(같이 쓰는 Claude 채팅 등). picker 의
+# blocked-handicap·tick 의 매분 점검·hysteresis 우회가 모두 이 함수를 쓴다.
+# 정기 sweep(한 시간에 한 번)에서만 보던 때는 상한을 넘겨 썼다(2026-11-14 m1: 77→82%).
+over_handicap_cap() {
+    local five="$1" seven="$2" handicap="$3" raw=0
+    [[ "$handicap" =~ ^[0-9]+$ ]] && (( handicap > 0 )) || return 1
+    [[ "$five" =~ ^[0-9]+$ ]] && raw=$five
+    [[ "$seven" =~ ^[0-9]+$ ]] && (( seven > raw )) && raw=$seven
+    (( raw + handicap >= 100 ))
+}
+
 # 포화 계정을 다시 쓸 수 있을 때까지 남은 초. is_saturated 와 같은 기준으로 막힌
 # 창마다 리셋까지 남은 시간을 보고, 둘 다 막혔으면 늦은 쪽. 리셋 시각을 모르면
 # (rem 0·빈 값) 999999999 — 아는 계정에 항상 진다.
@@ -1655,10 +1667,6 @@ pick_from_usage_data() {
             continue
         fi
         # status=="ok" from here on.
-        local has_handicap=0
-        if [[ "$handicap" =~ ^[0-9]+$ ]] && (( handicap > 0 )); then
-            has_handicap=1
-        fi
         # Normalize seven_rem for tie-break math. seven_rem==0 means we
         # don't know when this account's 7d window resets (no
         # resets_at from the API). Treat unknown as "infinity remaining"
@@ -1688,7 +1696,7 @@ pick_from_usage_data() {
         [[ "$five" =~ ^[0-9]+$ ]] && raw_max_p=$five
         [[ "$seven" =~ ^[0-9]+$ ]] && (( seven > raw_max_p )) && raw_max_p=$seven
         local raw_with_handicap=$(( raw_max_p + handicap ))
-        if (( has_handicap )) && (( raw_with_handicap >= 100 )); then
+        if over_handicap_cap "$five" "$seven" "$handicap"; then
             why_acct "$num" "blocked-handicap: raw ${raw_max_p}% + handicap ${handicap} = ${raw_with_handicap} >= 100 (최후 수단)"
             if [[ -z "$blocked_num" ]] || (( raw_with_handicap < blocked_score )); then
                 blocked_num="$num"
@@ -2352,8 +2360,16 @@ cmd_tick_pool() {
             # 직전 긴급 조회에서 이 계정이 이미 가장 나은 자리였으면(전부 포화) 보류 동안은
             # 다시 묻지 않는다 — 매분 전 계정 조회(429 위험)가 된다. 리셋은 아래 7d fast
             # path(캐시만 봄)와 정기 sweep 이 잡는다.
-            if is_saturated "$five" "$seven" && ! emergency_on_hold "$current"; then
-                echo "[$(date '+%Y-%m-%d %H:%M:%S')] Emergency: Account-$current saturated (5h=${five}% 7d=${seven}%) — switching now."
+            # handicap 상한도 매분 본다 — 정기 sweep 에서만 보면 한 시간 동안 상한을 넘겨 쓴다.
+            local hc reason=""
+            hc=$(jq -r --arg n "$current" '.accounts[$n].handicap // 0' "$SEQUENCE_FILE")
+            if is_saturated "$five" "$seven"; then
+                reason="Emergency: Account-$current saturated (5h=${five}% 7d=${seven}%)"
+            elif over_handicap_cap "$five" "$seven" "$hc"; then
+                reason="Handicap cap: Account-$current at 5h=${five}% 7d=${seven}% + handicap ${hc} >= 100"
+            fi
+            if [[ -n "$reason" ]] && ! emergency_on_hold "$current"; then
+                echo "[$(date '+%Y-%m-%d %H:%M:%S')] $reason — switching now."
                 CCSWITCH_HYSTERESIS_DELTA=0 cmd_switch_lowest
                 if [[ "$(identify_current_account)" == "$current" ]]; then
                     echo "$current $(date +%s)" > "$(emergency_hold_file)"
@@ -2415,9 +2431,10 @@ cmd_tick_pool() {
         if (( since >= 0 && since < reset_window )); then
             # 5h 제한 없는 판은 7d 리셋이 이른 계정부터 쓴다(EDF) — 방금 리셋된 계정은
             # 리셋이 가장 늦은 계정이 됐으니 옮기지 않는다. 옮기면 정기 sweep 이 다시
-            # 리셋 임박 계정으로 되돌려 한 번 오간다. 지금 계정이 포화(또는 조회 실패)면
-            # 예전처럼 옮긴다 — 다 막힌 판에서는 방금 리셋된 계정이 유일한 출구다.
+            # 리셋 임박 계정으로 되돌려 한 번 오간다. 지금 계정이 포화·handicap 상한(또는
+            # 조회 실패)이면 예전처럼 옮긴다 — 다 막힌 판에서는 방금 리셋된 계정이 유일한 출구다.
             if [[ "${seven:-}" =~ ^[0-9]+$ ]] && ! is_saturated "${five:-}" "$seven" \
+               && ! over_handicap_cap "${five:-}" "$seven" "${hc:-0}" \
                && all_no_five_hour_accounts "$current"; then
                 echo "[$(date '+%Y-%m-%d %H:%M:%S')] Account-$n 7d window just reset — no account has a 5h limit, so it goes to the back of the reset order; not switching."
                 continue
@@ -2521,12 +2538,18 @@ cmd_switch_lowest() {
     # 현재 계정이 이미 포화면 hysteresis 를 적용하지 않는다. "세션 끊김을
     # 피한다" 는 취지는 지금 계정을 계속 쓸 수 있을 때만 의미가 있고,
     # 100% 면 어차피 아무 작업도 못 하므로 붙잡아 둘 이유가 없다.
-    local cur_five cur_seven cur_saturated=0
+    local cur_five cur_seven cur_hc cur_saturated=0
     cur_five=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current_account" '$1==n{print $3}')
     cur_seven=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current_account" '$1==n{print $4}')
+    cur_hc=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current_account" '$1==n{print $5}')
     is_saturated "$cur_five" "$cur_seven" && cur_saturated=1
     if (( cur_saturated == 1 )); then
         echo "Note: current Account-$current_account is saturated (5h ${cur_five}% / 7d ${cur_seven}%) — bypassing hysteresis."
+    # handicap 상한을 넘은 계정도 더 쓰지 않는다 — 포화와 같이 다룬다. 안 그러면 다른 계정이
+    # 추정치뿐일 때 「멀쩡한 현재 계정에 머문다」가, 전부 포화일 때 hysteresis 가 붙잡는다.
+    elif over_handicap_cap "$cur_five" "$cur_seven" "$cur_hc"; then
+        cur_saturated=1
+        echo "Note: current Account-$current_account is at its handicap cap (5h ${cur_five}% / 7d ${cur_seven}% + handicap ${cur_hc}) — bypassing hysteresis."
     fi
     # 실측으로 멀쩡한 현재 계정을 두고, 실측이 없는(캐시 추정치·조회 불가) 계정으로는
     # 넘어가지 않는다. 캐시 추정치는 마지막 조회 이후 쓴 양이 빠져 있어 늘 실제보다 낮고,
@@ -2828,10 +2851,12 @@ predict_next_target_core() {
         current_status_p=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current" '$1==n{print $7}')
         # cmd_switch_lowest 와 동일하게: 현재 계정이 포화면 hysteresis 미적용.
         # 여기서 안 맞추면 표의 "Next target" 과 실제 전환 결과가 어긋난다.
-        local cf_p cs_p cur_sat_p=0
+        local cf_p cs_p ch_p cur_sat_p=0
         cf_p=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current" '$1==n{print $3}')
         cs_p=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current" '$1==n{print $4}')
+        ch_p=$(echo "$data" | /usr/bin/awk -F$'\x1f' -v n="$current" '$1==n{print $5}')
         is_saturated "$cf_p" "$cs_p" && cur_sat_p=1
+        over_handicap_cap "$cf_p" "$cs_p" "$ch_p" && cur_sat_p=1
         if (( cur_sat_p == 0 )) && [[ "$current_status_p" == "ok" && "$target_status" != "ok" ]]; then
             echo "Next target: Account-$current (staying — live and healthy; Account-$target has no live data, status=$target_status)"
             return 0
