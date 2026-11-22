@@ -1410,7 +1410,8 @@ gather_all_usage() {
         cred_cached=$(read_account_credentials "$num" "$email")
         config_backup="$BACKUP_DIR/configs/.claude-config-${num}-${email}.json"
         local login_cred="$cred_cached" login_ms
-        [[ "$num" == "$pool_cur" ]] && login_cred="$live_cred"
+        # live 를 못 읽으면(ssh 로 들어와 키체인이 잠김) 백업 칸 시각으로 — 보통 같은 로그인이다.
+        [[ "$num" == "$pool_cur" && -n "$live_cred" ]] && login_cred="$live_cred"
         if [[ "$num" == "$pool_cur" ]]; then
             notify_login_expiry "$num" "$email" "$login_cred" 1
         elif [[ "$live_nums" != *" $num "* ]]; then
