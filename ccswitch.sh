@@ -375,41 +375,65 @@ notify_switch_macos() {
     fi
 }
 
-# 백업 칸의 refresh token 이 만료됐으면 macOS 알림을 한 번 보냄.
+# 로그인(refresh token) 만료를 알린다 — 만료됐을 때 한 번, 만료 RELOGIN_WARN_HOURS 전에 한 번
+# (macOS 알림, 같은 refresh token 에는 한 번만). 곧 만료면 stderr 에도 매번 한 줄 남긴다.
+# refresh 만료는 로그인한 때부터 28일로 고정이고 갱신(회전)해도 늘지 않는다 — 그 계정을 써도
+# 소용없고 다시 로그인해야만 늘어난다(2026-11-22 실측: 8시간마다 갱신된 6번도 만료 시각이
+# 그대로였고, 매분 쓰이던 m1 의 3번이 로그인 만료로 멈췄다).
 # access token 만료는 알리지 않음 — 쉬는 계정은 약 8시간이면 늘 만료 상태이고
-# --refresh 나 전환으로 되살아남. refresh 만료는 /login 후 --add-account 말고는 복구 불가.
-# 만료 전 무효화(다른 곳에서 회전·로그아웃)는 만료 시각만으로는 알 수 없음.
-notify_refresh_expired() {
-    local num="$1" email="$2" cred="$3"
-    local refresh_ms
+# --refresh 나 전환으로 되살아남. 만료 전 무효화(다른 곳에서 회전·로그아웃)는 만료 시각만으로는 알 수 없음.
+# $4 = 1 이면 이 풀이 지금 쓰는 계정 — $3 은 live 자격증명이다. --relogin 은 지금 계정을
+# 거절하므로 안내가 다르다(만료면 다른 계정으로 옮긴 뒤 --relogin, 곧 만료면 세션에서 /login).
+readonly RELOGIN_WARN_HOURS=24
+# 표의 Login 칸(로그인 만료까지 남은 시간). 사용량 TSV(13칸) 계약 밖이라 gather 가 계정마다 epoch 를 남긴다.
+readonly LOGIN_EXPIRY_DIR="$BACKUP_DIR/login-expiry"
+notify_login_expiry() {
+    local num="$1" email="$2" cred="$3" current="${4:-0}"
+    local refresh_ms left when marker title msg label org_name org_uuid hash
     refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$cred" 2>/dev/null || echo 0)
-    [[ "$refresh_ms" =~ ^[0-9]+$ ]] && (( refresh_ms > 0 && refresh_ms / 1000 <= $(date +%s) )) || return 0
+    [[ "$refresh_ms" =~ ^[0-9]+$ ]] && (( refresh_ms > 0 )) || return 0
+    left=$(( refresh_ms / 1000 - $(date +%s) ))
+    (( left <= RELOGIN_WARN_HOURS * 3600 )) || return 0
+    when=$(date -r "$(( refresh_ms / 1000 ))" '+%m-%d %H:%M' 2>/dev/null || echo "?")
+    if (( left > 0 )); then
+        if (( current )); then
+            echo "  [Account-$num $email] login expires $when (in $(format_back_in "$left")) — /login in a session ahead (using it does not extend)" >&2
+        else
+            echo "  [Account-$num $email] login expires $when (in $(format_back_in "$left")) — run --relogin $num ahead (using it does not extend)" >&2
+        fi
+    fi
     command -v terminal-notifier >/dev/null 2>&1 || command -v osascript >/dev/null 2>&1 || return 0
 
-    # 풀이 지금 쓰는 계정은 Claude Code 가 live 저장소에서 갱신하므로 백업 칸 시각과 무관.
-    local p
-    for p in $(pool_names); do
-        [[ "$(pool_current_account "$p" 2>/dev/null || true)" == "$num" ]] && return 0
-    done
-
-    # 같은 refresh token 은 한 번만 — 재로그인으로 토큰이 바뀌면 다시 알림 대상.
-    # 전송이 실패해도 기록은 남김: LaunchAgent 처럼 알림 권한이 없는 곳에서 매분 재시도하지 않게.
-    # 원문 토큰은 저장하지 않음.
-    local hash marker_dir marker
-    hash=$(jq -r '.claudeAiOauth.refreshToken // ""' <<<"$cred" 2>/dev/null | shasum -a 256 | cut -c1-64) || return 0
-    marker_dir="$BACKUP_DIR/expiry-notified"
-    marker="$marker_dir/account-$num"
-    [[ -f "$marker" && "$(cat "$marker" 2>/dev/null)" == "$hash" ]] && return 0
-    mkdir -p "$marker_dir" && printf '%s\n' "$hash" > "$marker" || return 0
-
-    local org_name org_uuid label msg title="Claude Code 로그인 만료"
     org_name=$(jq -r --arg n "$num" '.accounts[$n].organizationName // ""' "$SEQUENCE_FILE" 2>/dev/null) || org_name=""
     org_uuid=$(jq -r --arg n "$num" '.accounts[$n].organizationUuid // ""' "$SEQUENCE_FILE" 2>/dev/null) || org_uuid=""
     label="Account-$num $email"
     if [[ -n "$org_name$org_uuid" ]]; then
         label+=" ($(format_org_label "$org_name" "$org_uuid" "$email"))"
     fi
-    msg="$label 의 로그인(refresh token)이 만료되었습니다. ccswitch.sh --relogin $num 으로 다시 로그인해 주세요(전환하지 않습니다)."
+    if (( left <= 0 )); then
+        marker="$BACKUP_DIR/expiry-notified/account-$num"
+        title="Claude Code 로그인 만료"
+        if (( current )); then
+            msg="지금 쓰는 $label 의 로그인(refresh token)이 만료되어 다른 계정으로 옮깁니다. 옮긴 뒤 ccswitch.sh --relogin $num 으로, 옮길 계정이 없으면 세션에서 /login 으로 다시 로그인해 주세요."
+        else
+            msg="$label 의 로그인(refresh token)이 만료되었습니다. ccswitch.sh --relogin $num 으로 다시 로그인해 주세요(전환하지 않습니다)."
+        fi
+    else
+        marker="$BACKUP_DIR/expiry-warned/account-$num"
+        title="Claude Code 로그인 곧 만료"
+        if (( current )); then
+            msg="지금 쓰는 $label 의 로그인이 $when 에 만료됩니다. 써도 늘지 않으니 세션에서 /login 으로 미리 다시 로그인해 주세요."
+        else
+            msg="$label 의 로그인이 $when 에 만료됩니다. 써도 늘지 않으니 ccswitch.sh --relogin $num 으로 미리 다시 로그인해 주세요(전환하지 않습니다)."
+        fi
+    fi
+
+    # 같은 refresh token 은 한 번만 — 재로그인으로 토큰이 바뀌면 다시 알림 대상.
+    # 전송이 실패해도 기록은 남김: LaunchAgent 처럼 알림 권한이 없는 곳에서 매분 재시도하지 않게.
+    # 원문 토큰은 저장하지 않음.
+    hash=$(jq -r '.claudeAiOauth.refreshToken // ""' <<<"$cred" 2>/dev/null | shasum -a 256 | cut -c1-64) || return 0
+    [[ -f "$marker" && "$(cat "$marker" 2>/dev/null)" == "$hash" ]] && return 0
+    mkdir -p "$(dirname "$marker")" && printf '%s\n' "$hash" > "$marker" || return 0
 
     if command -v terminal-notifier >/dev/null 2>&1; then
         terminal-notifier -title "$title" -message "$msg" -sound default >/dev/null 2>&1 || true
@@ -697,6 +721,23 @@ read_live_store() {
         keychain) security find-generic-password -s "$(dir_keychain_service "$(pool_dir)")" -a "$USER" -w 2>/dev/null || true ;;
         file)     [[ -f "$(pool_dir)/.credentials.json" ]] && cat "$(pool_dir)/.credentials.json" || true ;;
     esac
+}
+
+# 이 풀에서 Claude Code 가 지금 쓰는 자격증명 — 키체인이 되면 키체인, 아니면 파일(Claude Code 와 같은 순서).
+read_live_credential() {
+    local src creds
+    for src in $(live_credential_sources); do
+        creds=$(read_live_store "$src")
+        [[ -n "${creds//[[:space:]]/}" ]] && { echo "$creds"; return 0; }
+    done
+    return 1
+}
+
+# 이 풀의 로그인(refresh token)이 만료됐다 — 이 풀의 세션은 전부 「Login expired」로 멈춰 있다.
+live_login_expired() {
+    local creds
+    creds=$(read_live_credential) || return 1
+    refresh_expired "$creds"
 }
 
 creds_expires_at() {
@@ -1285,7 +1326,8 @@ account_has_backup() {
 # 복구할 길이 없으니 전환 후보에서 뺀다. 2026-11-02 17:00 7d 리셋 즉시 전환이 refresh 가
 # 이미 만료된 4번으로 옮겨 1분 뒤 세션들이 로그인 만료로 멈췄다 — --list 와 알림은
 # 이미 「refresh 만료」를 알고 있었는데 전환 판단만 안 봤다.
-# 지금 쓰는 계정에는 쓰지 않는다: Claude Code 가 live 저장소에서 갱신하므로 백업 칸과 무관.
+# 지금 쓰는 계정은 백업 칸이 아니라 live 저장소로 본다(live_login_expired) — 백업 칸은
+# 동기화가 늦을 수 있다. refresh 만료는 로그인 28일 뒤로 고정이라 지금 쓰는 계정도 죽는다.
 refresh_expired() {
     local refresh_ms
     refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$1" 2>/dev/null || echo 0)
@@ -1334,6 +1376,11 @@ gather_all_usage() {
     for p in $(pool_names); do
         live_nums+="$(pool_current_account "$p" 2>/dev/null || true) "
     done
+    # 이 풀이 지금 쓰는 계정은 백업 칸 대신 live 저장소의 로그인으로 본다 — refresh 만료는
+    # 로그인 28일 뒤로 고정이라 지금 쓰는 계정도 죽는다(2026-11-22 m1 3번).
+    local pool_cur live_cred=""
+    pool_cur=$(identify_current_account 2>/dev/null || true)
+    [[ -n "$pool_cur" ]] && live_cred=$(read_live_credential || true)
 
     while read -r num; do
         [[ -z "$num" ]] && continue
@@ -1362,12 +1409,25 @@ gather_all_usage() {
         local cred_cached config_backup
         cred_cached=$(read_account_credentials "$num" "$email")
         config_backup="$BACKUP_DIR/configs/.claude-config-${num}-${email}.json"
-        notify_refresh_expired "$num" "$email" "$cred_cached"
+        local login_cred="$cred_cached" login_ms
+        [[ "$num" == "$pool_cur" ]] && login_cred="$live_cred"
+        if [[ "$num" == "$pool_cur" ]]; then
+            notify_login_expiry "$num" "$email" "$login_cred" 1
+        elif [[ "$live_nums" != *" $num "* ]]; then
+            notify_login_expiry "$num" "$email" "$login_cred"
+        fi
+        login_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$login_cred" 2>/dev/null || echo 0)
+        [[ "$login_ms" =~ ^[0-9]+$ ]] || login_ms=0
+        /bin/mkdir -p "$LOGIN_EXPIRY_DIR" 2>/dev/null \
+            && echo "$(( login_ms / 1000 ))" > "$LOGIN_EXPIRY_DIR/account-$num" 2>/dev/null || true
         if [[ ! -s "$config_backup" || -z "${cred_cached//[[:space:]]/}" ]]; then
             # 전환 불가 계정. 캐시 추정치로 채우면 "5h=0/7d=0" 처럼 보여 picker 가
             # 최우선으로 고른 뒤 perform_switch 에서 죽는다. 아예 후보에서 뺀다.
             status="nobackup"
             echo "  [Account-$num $email] no backup credentials — excluded (re-login and run --add-account)" >&2
+        elif [[ "$num" == "$pool_cur" ]] && refresh_expired "$live_cred"; then
+            status="nobackup"
+            echo "  [Account-$num $email] login expired (refresh token) — this session's login is dead; switching away (then run --relogin $num)" >&2
         elif [[ "$live_nums" != *" $num "* ]] && refresh_expired "$cred_cached"; then
             status="nobackup"
             echo "  [Account-$num $email] login expired (refresh token) — excluded (run --relogin $num)" >&2
@@ -1532,12 +1592,20 @@ format_remaining() {
 # Args: current_account_num (used for the "*" active marker).
 render_usage_table() {
     local current_account="${1:-}"
-    printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s\n' \
-        "" "#" "Email" "5h%" "5h-rst" "7d%" "7d-rst" "Fable" "Handicap" "Adjusted" "Ext"
+    printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
+        "" "#" "Email" "5h%" "5h-rst" "7d%" "7d-rst" "Fable" "Handicap" "Adjusted" "Ext" "Login"
     local num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc prefix ext_disp fable_disp
+    # Login 칸: 로그인(refresh token) 만료까지 남은 시간 — 로그인 28일 뒤로 고정, 써도 늘지 않는다.
+    local login_disp login_s now
+    now=$(date +%s)
     while IFS=$'\x1f' read -r num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc; do
         [[ -z "$num" ]] && continue
         if [[ "$num" == "$current_account" ]]; then prefix="*"; else prefix=" "; fi
+        login_disp="?"; login_s=0
+        [[ -f "$LOGIN_EXPIRY_DIR/account-$num" ]] && read -r login_s < "$LOGIN_EXPIRY_DIR/account-$num"
+        if [[ "$login_s" =~ ^[0-9]+$ ]] && (( login_s > 0 )); then
+            if (( login_s <= now )); then login_disp="expired"; else login_disp=$(format_back_in $(( login_s - now ))); fi
+        fi
         # Fable 컬럼: -1(또는 비어있음)은 이 계정/플랜에 Fable 한도가 없다는 뜻.
         # Fable handicap 이 걸려 있으면 "53+100" 처럼 붙여 보여준다.
         # 왜 안 뽑히는지 표에서 바로 보이게 하기 위함.
@@ -1563,23 +1631,23 @@ render_usage_table() {
             ext_disp="-"
         fi
         if [[ "$status" == "ok" ]]; then
-            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s\n' \
+            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
                 "$prefix" "$num" "$email" \
                 "$five" "$(format_remaining "$five_rem")" \
                 "$seven" "$(format_remaining "$seven_rem")" \
-                "$fable_disp" "$handicap" "$adjusted" "$ext_disp"
+                "$fable_disp" "$handicap" "$adjusted" "$ext_disp" "$login_disp"
         elif [[ "$status" == "estimated" ]]; then
             # "?" suffix marks values as cached estimates. Reset-time columns
             # interpolate naturally because cached reset epochs are absolute.
-            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s\n' \
+            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
                 "$prefix" "$num" "$email" \
                 "$([[ "$five" == "-" ]] && echo "-" || echo "${five}?")" "$(format_remaining "$five_rem")" \
                 "${seven}?" "$(format_remaining "$seven_rem")" \
-                "$fable_disp" "$handicap" "${adjusted}?" "$ext_disp"
+                "$fable_disp" "$handicap" "${adjusted}?" "$ext_disp" "$login_disp"
         else
-            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s\n' \
+            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
                 "$prefix" "$num" "$email" "-" "-" "-" "-" "-" "$handicap" \
-                "$([[ "$status" == "nobackup" ]] && echo "no-backup" || echo "N/A")" "$ext_disp"
+                "$([[ "$status" == "nobackup" ]] && echo "no-backup" || echo "N/A")" "$ext_disp" "$login_disp"
         fi
     done
 }
@@ -2348,6 +2416,18 @@ cmd_tick_pool() {
     local minute current email util five seven
     minute=$(date +%M)
     current=$(identify_current_account)
+
+    # 이 풀의 로그인이 죽었으면(refresh 만료 — 로그인 28일 뒤로 고정, 써도 늘지 않는다) 바로
+    # 옮긴다. 세션이 전부 「Login expired」로 멈춰 있는데, 아래 사용량 조회는 토큰이 죽어 조용히
+    # 실패할 뿐이라 아무도 몰랐다(2026-11-22 m1: 3번이 05시께 죽은 채 06:45 /login 까지 그대로).
+    if [[ -n "$current" ]] && live_login_expired && ! emergency_on_hold "$current"; then
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Login expired: Account-$current (this pool's login, refresh token) — switching now."
+        CCSWITCH_HYSTERESIS_DELTA=0 cmd_switch_lowest
+        if [[ "$(identify_current_account)" == "$current" ]]; then
+            echo "$current $(date +%s)" > "$(emergency_hold_file)"
+        fi
+        return 0
+    fi
 
     # Emergency saturation check: current account only (1 API call).
     if [[ -n "$current" ]]; then

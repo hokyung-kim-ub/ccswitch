@@ -299,7 +299,11 @@ rm -rf ~/.claude-switch-backup
 
 **"accessToken expired; skipping"** — 해당 계정의 OAuth 토큰 만료. ccswitch 는 토큰 refresh 를 직접 수행하지 않습니다. 그 계정으로 한 번 switch 하면 Claude Code 가 다음 호출 시 refresh 합니다. picker 의 `stale` tier 가 정확히 이런 만료 계정을 우선 선택하도록 설계됨.
 
-**「Claude Code 로그인 만료」 알림** — 백업 칸의 refresh token 이 만료된 계정(`--list` 에 `refresh 만료` 로 표시). access token 만료와 달리 전환이나 `--refresh` 로는 되살아나지 않는다. `ccswitch.sh --relogin <번호>` 로 그 계정만 다시 로그인한다(전환하지 않음). refresh 가 만료된 계정은 전환 후보에서도 빠진다. 사용량을 조회할 때(`--show-usage`·TUI·tick) 판정하며, 풀이 지금 쓰는 계정은 제외, 같은 토큰은 한 번만 알린다. 만료 시각 전에 무효가 된 토큰(다른 곳에서 회전·로그아웃)은 알 수 없다. 알림 권한이 없으면 표시되지 않는다.
+**로그인 만료 (refresh token)** — refresh token 은 **로그인한 때부터 28일로 고정**이고, 갱신(회전)하거나 그 계정을 써도 늘지 않는다. 늘리는 방법은 다시 로그인하는 것뿐이다. 표의 `Login` 칸이 만료까지 남은 시간이다(지금 쓰는 계정은 live 로그인 기준).
+- **만료 24시간 전**: 「Claude Code 로그인 곧 만료」 알림을 한 번 보내고, `--show-usage` 에도 한 줄 남긴다. 다른 계정은 `ccswitch.sh --relogin <번호>`(전환하지 않음), 지금 쓰는 계정은 세션에서 `/login`.
+- **만료됨(다른 계정)**: 「Claude Code 로그인 만료」 알림, 전환 후보에서 빠진다. `--relogin <번호>` 로 되살린다.
+- **만료됨(지금 쓰는 계정)**: tick 이 매분 이 풀의 live 로그인을 보고, 죽었으면 바로 다른 계정으로 옮긴 뒤 알린다. 옮긴 뒤 `--relogin <번호>`, 옮길 계정이 없으면 세션에서 `/login`.
+- 같은 토큰에는 한 번만 알린다. 만료 시각 전에 무효가 된 토큰(다른 곳에서 회전·로그아웃)은 알 수 없다. 알림 권한이 없으면 표시되지 않는다.
 
 **`/status` 는 새 계정인데 quota 는 옛 계정에서 줄어듦 / 두 칸의 사용량이 똑같음** — macOS 에는 자격증명 저장소가 둘 있다(키체인, 그리고 키체인이 잠긴 ssh 세션이 쓰는 `~/.claude/.credentials.json`). 둘이 서로 다른 계정이 될 수 있어서, ccswitch 는 두 저장소의 토큰 주인을 프로필 API 로 확인해 **주인의 칸에만** 백업한다. 예전 버전은 `.claude.json` 이 말하는 계정 칸에 키체인 값을 무조건 써서 남의 토큰이 들어갔다. 이미 섞인 칸은 그 계정으로 다시 로그인한 뒤 `--sync-current`.
 
