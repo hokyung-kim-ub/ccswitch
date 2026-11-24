@@ -387,6 +387,8 @@ notify_switch_macos() {
 readonly RELOGIN_WARN_HOURS=24
 # 표의 Login 칸(로그인 만료까지 남은 시간). 사용량 TSV(13칸) 계약 밖이라 gather 가 계정마다 epoch 를 남긴다.
 readonly LOGIN_EXPIRY_DIR="$BACKUP_DIR/login-expiry"
+# 만료 전에 죽은 refresh token 의 sha256 목록(refresh_revoked).
+readonly REFRESH_DEAD_DIR="$BACKUP_DIR/refresh-dead"
 notify_login_expiry() {
     local num="$1" email="$2" cred="$3" current="${4:-0}"
     local refresh_ms left when marker title msg label org_name org_uuid hash
@@ -767,7 +769,9 @@ token_status_label() {
     access_ms=$(creds_expires_at "$cred")
     refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$cred" 2>/dev/null || echo 0)
     [[ "$refresh_ms" =~ ^[0-9]+$ ]] || refresh_ms=0
-    if (( refresh_ms == 0 )); then
+    if refresh_revoked "$cred"; then
+        refresh_part="refresh 죽음(만료 전, 갱신 실패) — --relogin 으로 다시 로그인"
+    elif (( refresh_ms == 0 )); then
         refresh_part="refresh ?"
     elif (( refresh_ms / 1000 <= now )); then
         refresh_part="refresh 만료 — --relogin 으로 다시 로그인"
@@ -1331,7 +1335,33 @@ account_has_backup() {
 refresh_expired() {
     local refresh_ms
     refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$1" 2>/dev/null || echo 0)
-    [[ "$refresh_ms" =~ ^[0-9]+$ ]] && (( refresh_ms > 0 && refresh_ms / 1000 <= $(date +%s) ))
+    [[ "$refresh_ms" =~ ^[0-9]+$ ]] && (( refresh_ms > 0 && refresh_ms / 1000 <= $(date +%s) )) && return 0
+    refresh_revoked "$1"
+}
+
+# 만료 시각 전에 죽은 refresh token(다른 곳의 로그아웃·회전 등). 만료 시각만으로는 알 수 없어서
+# --refresh 가 Claude Code 에게 갱신을 시켜 「could not be refreshed」로 실패하면 그 토큰의
+# sha256 을 REFRESH_DEAD_DIR 에 남긴다. 토큰 자체는 남기지 않는다. 다시 로그인하면 토큰이
+# 바뀌어 표시는 저절로 풀린다. 2026-11-24 9번이 만료 8일 전에 죽어 --refresh 가 며칠째
+# 「이미 죽음」을 냈는데 표·전환은 몰라서, 11:00 7d 리셋 즉시 전환이 9번으로 옮겼다.
+refresh_token_hash() {
+    local rt
+    rt=$(jq -r '.claudeAiOauth.refreshToken // empty' <<<"$1" 2>/dev/null || true)
+    [[ -n "$rt" ]] || return 1
+    printf '%s' "$rt" | shasum -a 256 | cut -c1-64
+}
+
+refresh_revoked() {
+    local hash
+    hash=$(refresh_token_hash "$1") || return 1
+    [[ -f "$REFRESH_DEAD_DIR/$hash" ]]
+}
+
+mark_refresh_dead() {
+    local num="$1" hash
+    hash=$(refresh_token_hash "$2") || return 0
+    /bin/mkdir -p "$REFRESH_DEAD_DIR" 2>/dev/null || return 0
+    echo "Account-$num $(date '+%Y-%m-%d %H:%M')" > "$REFRESH_DEAD_DIR/$hash" 2>/dev/null || true
 }
 
 get_account_fable_handicap() {
@@ -1419,8 +1449,10 @@ gather_all_usage() {
         fi
         login_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$login_cred" 2>/dev/null || echo 0)
         [[ "$login_ms" =~ ^[0-9]+$ ]] || login_ms=0
+        local login_val="$(( login_ms / 1000 ))"
+        refresh_revoked "$login_cred" && login_val="revoked"
         /bin/mkdir -p "$LOGIN_EXPIRY_DIR" 2>/dev/null \
-            && echo "$(( login_ms / 1000 ))" > "$LOGIN_EXPIRY_DIR/account-$num" 2>/dev/null || true
+            && echo "$login_val" > "$LOGIN_EXPIRY_DIR/account-$num" 2>/dev/null || true
         if [[ ! -s "$config_backup" || -z "${cred_cached//[[:space:]]/}" ]]; then
             # 전환 불가 계정. 캐시 추정치로 채우면 "5h=0/7d=0" 처럼 보여 picker 가
             # 최우선으로 고른 뒤 perform_switch 에서 죽는다. 아예 후보에서 뺀다.
@@ -1431,7 +1463,11 @@ gather_all_usage() {
             echo "  [Account-$num $email] login expired (refresh token) — this session's login is dead; switching away (then run --relogin $num)" >&2
         elif [[ "$live_nums" != *" $num "* ]] && refresh_expired "$cred_cached"; then
             status="nobackup"
-            echo "  [Account-$num $email] login expired (refresh token) — excluded (run --relogin $num)" >&2
+            if refresh_revoked "$cred_cached"; then
+                echo "  [Account-$num $email] login revoked before expiry (refresh failed) — excluded (run --relogin $num)" >&2
+            else
+                echo "  [Account-$num $email] login expired (refresh token) — excluded (run --relogin $num)" >&2
+            fi
         elif util_pair=$(fetch_account_utilization "$num" "$email" "$cred_cached"); then
             status="ok"
         else
@@ -1591,20 +1627,43 @@ format_remaining() {
 
 # Render a usage table from gather_all_usage TSV on stdin.
 # Args: current_account_num (used for the "*" active marker).
+# 표의 한 줄(12칸). $1 이 0 이면 5h%·5h-rst 두 칸(4·5번째)을 뺀다.
+usage_table_row() {
+    local with_five="$1"; shift
+    if (( with_five )); then
+        printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' "$@"
+    else
+        printf '%-3s %-2s %-32s %5s %7s %8s %9s %9s %4s %7s\n' "$1" "$2" "$3" "${@:6}"
+    fi
+}
+
 render_usage_table() {
     local current_account="${1:-}"
-    printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
-        "" "#" "Email" "5h%" "5h-rst" "7d%" "7d-rst" "Fable" "Handicap" "Adjusted" "Ext" "Login"
     local num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc prefix ext_disp fable_disp
+    # 5h 한도가 있는 계정이 하나도 없으면(모든 줄이 「-」) 5h 두 칸은 보여 줄 게 없어 뺀다.
+    # 그래서 줄을 먼저 다 받아 둔다.
+    local rows=() row with_five=0
+    while IFS= read -r row; do
+        [[ -n "$row" ]] || continue
+        rows+=("$row")
+        IFS=$'\x1f' read -r num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc <<<"$row"
+        [[ "$status" == "ok" || "$status" == "estimated" ]] && [[ -n "$five" && "$five" != "-" ]] && with_five=1
+    done
+    usage_table_row "$with_five" \
+        "" "#" "Email" "5h%" "5h-rst" "7d%" "7d-rst" "Fable" "Handicap" "Adjusted" "Ext" "Login"
     # Login 칸: 로그인(refresh token) 만료까지 남은 시간 — 로그인 28일 뒤로 고정, 써도 늘지 않는다.
+    # 만료 전에 죽은 로그인(refresh_revoked)은 「revoked」.
     local login_disp login_s now
     now=$(date +%s)
-    while IFS=$'\x1f' read -r num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc; do
+    for row in ${rows[@]+"${rows[@]}"}; do
+        IFS=$'\x1f' read -r num email five seven handicap adjusted status five_rem seven_rem has_extra extra_util fable fable_hc <<<"$row"
         [[ -z "$num" ]] && continue
         if [[ "$num" == "$current_account" ]]; then prefix="*"; else prefix=" "; fi
         login_disp="?"; login_s=0
         [[ -f "$LOGIN_EXPIRY_DIR/account-$num" ]] && read -r login_s < "$LOGIN_EXPIRY_DIR/account-$num"
-        if [[ "$login_s" =~ ^[0-9]+$ ]] && (( login_s > 0 )); then
+        if [[ "$login_s" == "revoked" ]]; then
+            login_disp="revoked"
+        elif [[ "$login_s" =~ ^[0-9]+$ ]] && (( login_s > 0 )); then
             if (( login_s <= now )); then login_disp="expired"; else login_disp=$(format_back_in $(( login_s - now ))); fi
         fi
         # Fable 컬럼: -1(또는 비어있음)은 이 계정/플랜에 Fable 한도가 없다는 뜻.
@@ -1632,7 +1691,7 @@ render_usage_table() {
             ext_disp="-"
         fi
         if [[ "$status" == "ok" ]]; then
-            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
+            usage_table_row "$with_five" \
                 "$prefix" "$num" "$email" \
                 "$five" "$(format_remaining "$five_rem")" \
                 "$seven" "$(format_remaining "$seven_rem")" \
@@ -1640,13 +1699,13 @@ render_usage_table() {
         elif [[ "$status" == "estimated" ]]; then
             # "?" suffix marks values as cached estimates. Reset-time columns
             # interpolate naturally because cached reset epochs are absolute.
-            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
+            usage_table_row "$with_five" \
                 "$prefix" "$num" "$email" \
                 "$([[ "$five" == "-" ]] && echo "-" || echo "${five}?")" "$(format_remaining "$five_rem")" \
                 "${seven}?" "$(format_remaining "$seven_rem")" \
                 "$fable_disp" "$handicap" "${adjusted}?" "$ext_disp" "$login_disp"
         else
-            printf '%-3s %-2s %-32s %5s %7s %5s %7s %8s %9s %9s %4s %7s\n' \
+            usage_table_row "$with_five" \
                 "$prefix" "$num" "$email" "-" "-" "-" "-" "-" "$handicap" \
                 "$([[ "$status" == "nobackup" ]] && echo "no-backup" || echo "N/A")" "$ext_disp" "$login_disp"
         fi
@@ -3202,6 +3261,10 @@ cmd_refresh() {
         if [[ -z "${creds//[[:space:]]/}" || ! -s "$cfgfile" ]]; then
             echo "  Account-$n  백업 없음 — 재로그인 후 --add-account 필요"; skip=$((skip+1)); continue
         fi
+        if refresh_revoked "$creds"; then
+            echo "  Account-$n  refresh 토큰이 이미 죽음(지난 갱신 실패) — ccswitch.sh --relogin $n 필요, 건너뜀"
+            skip=$((skip+1)); continue
+        fi
         old_exp=$(jq -r '.claudeAiOauth.expiresAt // 0' <<<"$creds" 2>/dev/null || echo 0)
         # 터칭 모드(cold 예열)는 토큰이 멀쩡해도 건드린다 — 목적이 갱신이 아니라
         # claude 를 한 번 돌려 5h 창을 시작하는 것이다.
@@ -3257,6 +3320,8 @@ cmd_refresh() {
             first=$( { echo "$out" | grep -v '^Warning: no stdin' || true; } | head -1 | cut -c1-70 )
             if [[ "$out" == *"could not be refreshed"* || "$out" == *"/login"* ]]; then
                 reason="refresh 토큰이 이미 죽음 — ccswitch.sh --relogin $n 필요"
+                # 표·전환 후보가 알도록 남긴다. 「/login」만 보인 경우는 다른 실패일 수 있어 남기지 않는다.
+                [[ "$out" == *"could not be refreshed"* ]] && mark_refresh_dead "$n" "$creds"
             elif (( new_exp <= old_exp )); then
                 reason="토큰이 갱신되지 않음"
             else
