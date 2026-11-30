@@ -3580,6 +3580,23 @@ cmd_relogin_tg_run() {
     relogin_tg_cleanup "$n" keep-session
 }
 
+# 계정 N 의 조직을 「개인/단체 — 「이름」」으로. 같은 메일이 개인·단체 두 조직에 있을 수 있어서
+# (예: sglim@unitblack.co.kr 은 개인 Max 와 단체 Unitblack 둘 다) 로그인 때 고를 조직을 밝힌다.
+# 종류(organizationType)가 비어 있는 설정이 있어 그때는 이름이 「메일's Organization」인지로 가른다.
+account_org_kind() {
+    local n="$1" email="$2" name type
+    name=$(jq -r --arg n "$n" '.accounts[$n].organizationName // ""' "$SEQUENCE_FILE")
+    type=$(jq -r '.oauthAccount.organizationType // ""' "$BACKUP_DIR/configs/.claude-config-${n}-${email}.json" 2>/dev/null || true)
+    case "$type" in
+        *team*|*enterprise*) echo "단체 — 「${name:-?}」" ;;
+        claude_max|claude_pro) echo "개인 — 「${name:-$email}」" ;;
+        *)
+            if [[ -z "$name" || "$name" == "$email's Organization" ]]; then echo "개인 — 「${name:-$email}」"
+            else echo "단체 — 「$name」"; fi
+            ;;
+    esac
+}
+
 # 계정 N 의 로그인을 띄우고 링크를 텔레그램으로 보낸다(--relogin-tg).
 relogin_tg_send() {
     local n="$1" email url cred refresh_ms when state mid
@@ -3599,8 +3616,9 @@ relogin_tg_send() {
         state="다시 로그인이 필요합니다."
     fi
     mid=$(tg_send "🔑 [$(tg_name) · $n] $email
+조직: $(account_org_kind "$n" "$email")
 $state
-① 아래 링크를 열어 이 계정으로 로그인해 주세요.
+① 아래 링크를 열어 이 계정으로 로그인해 주세요. 조직을 고르라고 하면 위 조직을 고르세요.
 ② 나온 코드를 복사해 이 메시지에 답장으로 보내 주세요.
 $url") || true
     if [[ -z "$mid" ]]; then
