@@ -3447,6 +3447,9 @@ relogin_store() {
 readonly RELOGIN_TG_PREFIX="$BACKUP_DIR/relogin-tg."
 # 답이 없으면 이만큼 뒤 닫고 다시 보낸다.
 readonly RELOGIN_TG_MAX_AGE=$(( 12 * 3600 ))
+# 만료 이만큼 전부터 링크를 보낸다 — 표·알림의 경고(RELOGIN_WARN_HOURS, 24)보다 일찍. 같으면 매시 점검을
+# 기다리는 동안 경고가 먼저 보였다(2026-12-01 m3 6번: 23h36m 남았다는 경고를 봤는데 링크는 아직).
+readonly RELOGIN_TG_AHEAD_HOURS=48
 
 tg_enabled() {
     [[ -f "$SEQUENCE_FILE" ]] && jq -e '.settings.telegram | type == "object"' "$SEQUENCE_FILE" >/dev/null 2>&1
@@ -3607,7 +3610,7 @@ account_org_kind() {
 
 # 이 맥에서 다시 로그인이 필요한 계정의 로그인을 띄우고, 계정마다 한 줄씩 찍는다(--relogin-tg-prepare [번호]).
 #   번호<US>메일<US>조직<US>상태<US>링크      — hub 가 이것으로 메시지를 만든다.
-# 번호를 주면 그 계정만(이미 기다리는 로그인이 있어도 새로 띄운다). 안 주면 24시간 안에 만료되거나 죽은
+# 번호를 주면 그 계정만(이미 기다리는 로그인이 있어도 새로 띄운다). 안 주면 RELOGIN_TG_AHEAD_HOURS 안에 만료되거나 죽은
 # 로그인(지금 쓰는 계정 제외 — 그 로그인은 세션이 쓰는 중이라, 죽으면 tick 이 옮기고 그 뒤에 잡힌다)을
 # 찾되, 기다리는 로그인이 살아 있거나 같은 토큰에 RELOGIN_TG_MAX_AGE 안에 보낸 계정은 건너뛴다.
 # 로그인은 키체인을 쓸 수 있는 화면 세션의 tmux 서버에서 돌아야 한다 — ssh 로 불렸는데 tmux 서버가
@@ -3630,7 +3633,7 @@ cmd_relogin_tg_prepare() {
         [[ "$refresh_ms" =~ ^[0-9]+$ ]] || refresh_ms=0
         if [[ -z "$only" ]]; then
             [[ "$live" == *" $n "* ]] && continue
-            if ! refresh_revoked "$cred" && ! (( refresh_ms > 0 && refresh_ms / 1000 - now <= RELOGIN_WARN_HOURS * 3600 )); then
+            if ! refresh_revoked "$cred" && ! (( refresh_ms > 0 && refresh_ms / 1000 - now <= RELOGIN_TG_AHEAD_HOURS * 3600 )); then
                 continue
             fi
             if relogin_tg_alive "$n"; then
