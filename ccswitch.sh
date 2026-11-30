@@ -2453,8 +2453,9 @@ cmd_tick() {
     for p in $(pool_names); do
         ( POOL="$p"; cmd_tick_pool ) || true
     done
-    # 텔레그램 다시 로그인(켠 맥만): 정기 분에 만료 임박 로그인의 링크를 보내고, hub 는 매분 답장을 읽는다.
-    if tg_enabled; then
+    # 텔레그램 다시 로그인(hub 맥만): 정기 분에 모든 맥의 만료 임박 로그인 링크를 보내고, 매분 답장을 읽는다.
+    # 다른 맥은 hub 가 ssh 로 부른다 — 봇·설정·tick 이 없어도 된다.
+    if tg_is_hub; then
         if (( 10#$(date +%M) == $(sweep_minute) )); then relogin_tg_scan || true; fi
         # 40초 기다린다 — tick(매분) 안에서 답장을 거의 바로 받게(20초일 땐 결과가 최대 40초 늦어
         # 「응답이 없다」로 보였다, 2026-11-30). tick 이 60초를 넘기면 launchd 가 한 번 건너뛴다.
@@ -3555,7 +3556,8 @@ relogin_tg_start() {
     echo "$url"
 }
 
-# tmux 안에서 돈다(--relogin-tg-run). 코드가 FIFO 로 들어오면 로그인이 끝나고, 결과를 텔레그램에 답한다.
+# tmux 안에서 돈다(--relogin-tg-run). 코드가 FIFO 로 들어오면 로그인이 끝나고, 결과를 파일에 남긴다 —
+# 코드를 넣은 쪽(--relogin-tg-code)이 그 결과를 읽어 hub 로 돌려준다. 이 맥은 봇을 몰라도 된다.
 cmd_relogin_tg_run() {
     local n="$1" D="${RELOGIN_TG_PREFIX}$1" email uuid org bin rc=0 new msg svc
     email=$(jq -r --arg n "$n" '.accounts[$n].email // ""' "$SEQUENCE_FILE")
@@ -3571,11 +3573,9 @@ cmd_relogin_tg_run() {
         new=$(security find-generic-password -s "$svc" -a "$USER" -w 2>/dev/null || true)
         [[ -z "$new" && -f "$D/.credentials.json" ]] && new=$(cat "$D/.credentials.json")
         msg=$(relogin_store "$n" "$email" "$uuid" "$org" "$new" "$rc" 2>&1) || true
-        local sent
-        sent=$(tg_send "[$(tg_name) · $n] $msg" "$(cat "$D/msg" 2>/dev/null || true)" 2>/dev/null) || true
+        printf '%s\n' "$msg" > "${RELOGIN_TG_PREFIX}result.$n"
         # tmux 세션의 출력은 남지 않으니 결과를 파일에 적는다(토큰·코드는 적지 않는다).
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Account-$n ${msg%%$'\n'*} · 텔레그램 ${sent:+보냄 $sent}${sent:-못 보냄}" \
-            >> "$BACKUP_DIR/relogin-tg.log"
+        echo "[$(date '+%Y-%m-%d %H:%M:%S')] Account-$n ${msg%%$'\n'*}" >> "$BACKUP_DIR/relogin-tg.log"
     fi
     relogin_tg_cleanup "$n" keep-session
 }
@@ -3597,57 +3597,112 @@ account_org_kind() {
     esac
 }
 
-# 계정 N 의 로그인을 띄우고 링크를 텔레그램으로 보낸다(--relogin-tg).
-relogin_tg_send() {
-    local n="$1" email url cred refresh_ms when state mid
-    tg_load || { echo "텔레그램 봇 설정이 없다(.settings.telegram 의 tokenVar·chatVar 변수)." >&2; return 1; }
-    email=$(jq -r --arg n "$n" '.accounts[$n].email // ""' "$SEQUENCE_FILE")
-    url=$(relogin_tg_start "$n") || return 1
-    cred=$(read_account_credentials "$n" "$email")
-    refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$cred" 2>/dev/null || echo 0)
-    [[ "$refresh_ms" =~ ^[0-9]+$ ]] || refresh_ms=0
-    if refresh_revoked "$cred"; then
-        state="로그인이 무효가 되었습니다."
-    elif (( refresh_ms > 0 )); then
-        when=$(date -r "$(( refresh_ms / 1000 ))" '+%m-%d %H:%M')
-        if (( refresh_ms / 1000 <= $(date +%s) )); then state="로그인이 $when 에 만료되었습니다."
-        else state="로그인이 $when 에 만료됩니다."; fi
-    else
-        state="다시 로그인이 필요합니다."
+# 이 맥에서 다시 로그인이 필요한 계정의 로그인을 띄우고, 계정마다 한 줄씩 찍는다(--relogin-tg-prepare [번호]).
+#   번호<US>메일<US>조직<US>상태<US>링크      — hub 가 이것으로 메시지를 만든다.
+# 번호를 주면 그 계정만(이미 기다리는 로그인이 있어도 새로 띄운다). 안 주면 24시간 안에 만료되거나 죽은
+# 로그인(지금 쓰는 계정 제외 — 그 로그인은 세션이 쓰는 중이라, 죽으면 tick 이 옮기고 그 뒤에 잡힌다)을
+# 찾되, 기다리는 로그인이 살아 있거나 같은 토큰에 RELOGIN_TG_MAX_AGE 안에 보낸 계정은 건너뛴다.
+# 로그인은 키체인을 쓸 수 있는 화면 세션의 tmux 서버에서 돌아야 한다 — ssh 로 불렸는데 tmux 서버가
+# 없으면(새로 띄우면 ssh 세션 쪽이라 키체인이 잠김) 아무것도 하지 않는다.
+cmd_relogin_tg_prepare() {
+    local only="${1:-}" n email cred refresh_ms live=" " p sent_hash sent_at started now url state when T
+    T=$(find_tmux) || { echo "tmux 가 없다." >&2; return 1; }
+    if [[ -n "${SSH_CONNECTION:-}" ]] && ! "$T" ls >/dev/null 2>&1; then
+        echo "화면 세션의 tmux 서버가 없다 — 키체인을 못 쓰므로 건너뛴다." >&2
+        return 1
     fi
-    mid=$(tg_send "🔑 [$(tg_name) · $n] $email
-조직: $(account_org_kind "$n" "$email")
+    now=$(date +%s)
+    for p in $(pool_names); do live+="$(pool_current_account "$p" 2>/dev/null || true) "; done
+    for n in $(jq -r '.accounts | keys | map(tonumber) | sort | .[]' "$SEQUENCE_FILE"); do
+        [[ -n "$only" && "$n" != "$only" ]] && continue
+        email=$(jq -r --arg n "$n" '.accounts[$n].email // ""' "$SEQUENCE_FILE")
+        [[ -s "$BACKUP_DIR/configs/.claude-config-${n}-${email}.json" ]] || continue
+        cred=$(read_account_credentials "$n" "$email")
+        refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$cred" 2>/dev/null || echo 0)
+        [[ "$refresh_ms" =~ ^[0-9]+$ ]] || refresh_ms=0
+        if [[ -z "$only" ]]; then
+            [[ "$live" == *" $n "* ]] && continue
+            if ! refresh_revoked "$cred" && ! (( refresh_ms > 0 && refresh_ms / 1000 - now <= RELOGIN_WARN_HOURS * 3600 )); then
+                continue
+            fi
+            if relogin_tg_alive "$n"; then
+                read -r started < "${RELOGIN_TG_PREFIX}$n/started" 2>/dev/null || started=0
+                (( now - started < RELOGIN_TG_MAX_AGE )) && continue
+            fi
+            sent_hash="" sent_at=0
+            [[ -f "$BACKUP_DIR/relogin-tg-sent/account-$n" ]] && read -r sent_hash sent_at < "$BACKUP_DIR/relogin-tg-sent/account-$n"
+            [[ "$sent_hash" == "$(refresh_token_hash "$cred")" && "$sent_at" =~ ^[0-9]+$ ]] \
+                && (( now - sent_at < RELOGIN_TG_MAX_AGE )) && continue
+        fi
+        url=$(relogin_tg_start "$n") || continue
+        if refresh_revoked "$cred"; then
+            state="로그인이 무효가 되었습니다."
+        elif (( refresh_ms > 0 )); then
+            when=$(date -r "$(( refresh_ms / 1000 ))" '+%m-%d %H:%M')
+            if (( refresh_ms / 1000 <= now )); then state="로그인이 $when 에 만료되었습니다."
+            else state="로그인이 $when 에 만료됩니다."; fi
+        else
+            state="다시 로그인이 필요합니다."
+        fi
+        mkdir -p "$BACKUP_DIR/relogin-tg-sent"
+        echo "$(refresh_token_hash "$cred") $now" > "$BACKUP_DIR/relogin-tg-sent/account-$n"
+        printf '%s\x1f%s\x1f%s\x1f%s\x1f%s\n' "$n" "$email" "$(account_org_kind "$n" "$email")" "$state" "$url"
+    done
+}
+
+# hub: 맥 이름의 다시 로그인을 띄우고 링크를 텔레그램으로 보낸다. $2 = 번호(없으면 그 맥의 필요한 계정 전부).
+relogin_tg_send() {
+    local name="$1" only="${2:-}" host lines n email org state url
+    tg_load || { echo "텔레그램 봇 설정이 없다(.settings.telegram 의 tokenVar·chatVar 변수)." >&2; return 1; }
+    host=$(relogin_tg_host "$name")
+    if [[ "$name" != "$(tg_name)" && -z "$host" ]]; then
+        echo "[$name] 은 hub 에 없는 맥이다." >&2
+        return 1
+    fi
+    lines=$(relogin_tg_on "$host" --relogin-tg-prepare $only </dev/null 2>/dev/null) || return 1
+    while IFS=$'\x1f' read -r n email org state url; do
+        [[ "$n" =~ ^[0-9]+$ && -n "$url" ]] || continue
+        if tg_send "🔑 [$name · $n] $email
+조직: $org
 $state
 ① 아래 링크를 열어 이 계정으로 로그인해 주세요. 조직을 고르라고 하면 위 조직을 고르세요.
 ② 나온 코드를 복사해 이 메시지에 답장으로 보내 주세요.
-$url") || true
-    if [[ -z "$mid" ]]; then
-        echo "텔레그램으로 보내지 못했다." >&2
-        relogin_tg_cleanup "$n"
-        return 1
-    fi
-    echo "$mid" > "${RELOGIN_TG_PREFIX}$n/msg"
-    mkdir -p "$BACKUP_DIR/relogin-tg-sent"
-    echo "$(refresh_token_hash "$cred") $(date +%s)" > "$BACKUP_DIR/relogin-tg-sent/account-$n"
-    echo "Account-$n 로그인 링크를 텔레그램으로 보냈다."
+$url" >/dev/null; then
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] relogin link → [$name · $n] $email"
+        fi
+    done <<<"$lines"
 }
 
-# stdin 의 코드를 계정 N 의 기다리는 로그인에 넣는다(--relogin-tg-code). 기다리는 로그인이 없으면 1.
+# stdin 의 코드를 계정 N 의 기다리는 로그인에 넣고(--relogin-tg-code), 로그인이 끝나 결과가 나오면 찍는다.
+# 기다리는 로그인이 없으면 1, 코드는 넣었는데 결과가 RELOGIN_TG_RESULT_WAIT 안에 안 나오면 2.
+readonly RELOGIN_TG_RESULT_WAIT=90
 cmd_relogin_tg_code() {
-    local n="$1" D="${RELOGIN_TG_PREFIX}$1" code w i
+    local n="$1" D="${RELOGIN_TG_PREFIX}$1" R="${RELOGIN_TG_PREFIX}result.$1" code w i
     IFS= read -r code || true
     [[ -n "$code" ]] || return 1
     relogin_tg_alive "$n" || return 1
+    rm -f "$R"
     touch "$D/code-sent"
     ( printf '%s\n' "$code" > "$D/in" ) &
     w=$!
     for i in $(seq 1 10); do
-        kill -0 "$w" 2>/dev/null || { wait "$w"; return $?; }
+        kill -0 "$w" 2>/dev/null || break
         sleep 0.5
     done
-    kill "$w" 2>/dev/null || true
-    rm -f "$D/code-sent"
-    return 1
+    if kill -0 "$w" 2>/dev/null; then
+        kill "$w" 2>/dev/null || true
+        rm -f "$D/code-sent"
+        return 1
+    fi
+    for i in $(seq 1 $(( RELOGIN_TG_RESULT_WAIT * 2 ))); do
+        if [[ -s "$R" ]]; then
+            cat "$R"
+            rm -f "$R"
+            return 0
+        fi
+        sleep 0.5
+    done
+    return 2
 }
 
 # 코드를 기다리는 계정 번호들(--relogin-tg-pending).
@@ -3661,42 +3716,29 @@ relogin_tg_pending() {
     return 0
 }
 
-# 매시: 이 맥에서 24시간 안에 만료되거나 이미 죽은 로그인을 찾아 링크를 보낸다.
-# 지금 쓰는 계정은 빼고(그 로그인은 세션이 쓰는 중 — 죽으면 tick 이 옮기고 그 뒤에 여기서 잡힌다),
-# 같은 토큰에는 RELOGIN_TG_MAX_AGE 에 한 번만 보낸다.
+tg_is_hub() {
+    tg_enabled && jq -e '.settings.telegram.hub | type == "object"' "$SEQUENCE_FILE" >/dev/null 2>&1
+}
+
+# hub 의 맥 이름들(자기 자신 먼저).
+tg_machines() {
+    tg_name
+    jq -r '.settings.telegram.hub | keys[]' "$SEQUENCE_FILE" 2>/dev/null || true
+}
+
+# hub, 매시: 모든 맥(닿는 것만)에서 다시 로그인이 필요한 계정의 링크를 보낸다.
 relogin_tg_scan() {
-    tg_enabled && tg_load || return 0
-    local n email cred refresh_ms live=" " p sent_hash sent_at started now
-    now=$(date +%s)
-    for p in $(pool_names); do live+="$(pool_current_account "$p" 2>/dev/null || true) "; done
-    for n in $(jq -r '.accounts | keys | map(tonumber) | sort | .[]' "$SEQUENCE_FILE"); do
-        [[ "$live" == *" $n "* ]] && continue
-        email=$(jq -r --arg n "$n" '.accounts[$n].email // ""' "$SEQUENCE_FILE")
-        [[ -s "$BACKUP_DIR/configs/.claude-config-${n}-${email}.json" ]] || continue
-        cred=$(read_account_credentials "$n" "$email")
-        refresh_ms=$(jq -r '.claudeAiOauth.refreshTokenExpiresAt // 0' <<<"$cred" 2>/dev/null || echo 0)
-        [[ "$refresh_ms" =~ ^[0-9]+$ ]] || refresh_ms=0
-        if ! refresh_revoked "$cred" && ! (( refresh_ms > 0 && refresh_ms / 1000 - now <= RELOGIN_WARN_HOURS * 3600 )); then
-            continue
-        fi
-        if relogin_tg_alive "$n"; then
-            read -r started < "${RELOGIN_TG_PREFIX}$n/started" 2>/dev/null || started=0
-            (( now - started < RELOGIN_TG_MAX_AGE )) && continue
-            relogin_tg_cleanup "$n"
-        fi
-        sent_hash="" sent_at=0
-        [[ -f "$BACKUP_DIR/relogin-tg-sent/account-$n" ]] && read -r sent_hash sent_at < "$BACKUP_DIR/relogin-tg-sent/account-$n"
-        [[ "$sent_hash" == "$(refresh_token_hash "$cred")" && "$sent_at" =~ ^[0-9]+$ ]] \
-            && (( now - sent_at < RELOGIN_TG_MAX_AGE )) && continue
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] $(relogin_tg_send "$n" 2>&1)"
+    tg_is_hub && tg_load || return 0
+    local m
+    for m in $(tg_machines); do
+        relogin_tg_send "$m" || true
     done
 }
 
-# 답장을 받는 맥(hub)에서만: 텔레그램 답장을 읽어 코드를 그 맥의 기다리는 로그인에 넣는다.
+# hub 에서만: 텔레그램 답장을 읽어 코드를 그 맥의 기다리는 로그인에 넣는다.
 # 답장이 아니어도 기다리는 로그인이 하나뿐이면 그쪽으로 간다. $1 = 오래 기다리기(초).
 relogin_tg_poll() {
-    tg_enabled && jq -e '.settings.telegram.hub | type == "object"' "$SEQUENCE_FILE" >/dev/null 2>&1 || return 0
-    tg_load || return 0
+    tg_is_hub && tg_load || return 0
     local off_file="$BACKUP_DIR/telegram-offset" off=0 resp uid chat mid text rtext
     [[ -f "$off_file" ]] && read -r off < "$off_file"
     [[ "$off" =~ ^[0-9]+$ ]] || off=0
@@ -3729,7 +3771,7 @@ relogin_tg_on() {
 }
 
 relogin_tg_route() {
-    local mid="$1" code text="$2" rtext="$3" name="" n="" host m p hits=""
+    local mid="$1" code text="$2" rtext="$3" name="" n="" host m p hits="" out rc=0
     code=$(printf '%s' "$text" | tr -d '[:space:]')
     # 코드 꼴(긴 한 덩어리)이 아니면 다른 글이다 — 건드리지 않는다.
     [[ "$code" =~ ^[A-Za-z0-9_#.-]{20,}$ ]] || return 0
@@ -3738,7 +3780,7 @@ relogin_tg_route() {
         n="${BASH_REMATCH[2]}"
     else
         # 답장이 아니면: 기다리는 로그인이 하나뿐일 때만 그쪽으로.
-        for m in "$(tg_name)" $(jq -r '.settings.telegram.hub | keys[]' "$SEQUENCE_FILE" 2>/dev/null); do
+        for m in $(tg_machines); do
             host=$(relogin_tg_host "$m")
             for p in $(relogin_tg_on "$host" --relogin-tg-pending 2>/dev/null </dev/null); do hits+="$m $p"$'\n'; done
         done
@@ -3753,12 +3795,14 @@ relogin_tg_route() {
         tg_send "[$name] 은 이 봇이 모르는 맥입니다." "$mid" >/dev/null || true
         return 0
     fi
-    if printf '%s\n' "$code" | relogin_tg_on "$host" --relogin-tg-code "$n" >/dev/null 2>&1; then
-        echo "[$(date '+%Y-%m-%d %H:%M:%S')] relogin code → [$name · $n]"
-    else
-        tg_send "[$name · $n] 그 로그인은 이미 닫혔습니다 — 새 링크를 보냅니다." "$mid" >/dev/null || true
-        relogin_tg_on "$host" --relogin-tg "$n" </dev/null >/dev/null 2>&1 || true
-    fi
+    out=$(printf '%s\n' "$code" | relogin_tg_on "$host" --relogin-tg-code "$n" 2>/dev/null) || rc=$?
+    case "$rc" in
+        0)  tg_send "[$name · $n] $out" "$mid" >/dev/null || true
+            echo "[$(date '+%Y-%m-%d %H:%M:%S')] relogin code → [$name · $n] ${out%%$'\n'*}" ;;
+        2)  tg_send "[$name · $n] 코드는 넣었는데 결과가 늦습니다 — 잠시 뒤 표(Login 칸)로 확인해 주세요." "$mid" >/dev/null || true ;;
+        *)  tg_send "[$name · $n] 그 로그인은 이미 닫혔습니다 — 새 링크를 보냅니다." "$mid" >/dev/null || true
+            relogin_tg_send "$name" "$n" || true ;;
+    esac
 }
 
 cmd_sync_current() {
@@ -4467,7 +4511,7 @@ show_usage() {
     echo "  --sync-current                             Refresh current account's backup from live state"
     echo "  --refresh [num...]                         만료된 백업 토큰을 claude -p 로 갱신 (지금 쓰는 계정 제외, 계정당 Haiku 1회)"
     echo "  --relogin <num>                            전환하지 않고 그 계정만 다시 로그인 (refresh 만료 계정용, 브라우저 로그인)"
-    echo "  --relogin-tg <num>                         그 계정 로그인 링크를 텔레그램으로 보내고, 답장한 코드로 다시 로그인 (.settings.telegram)"
+    echo "  --relogin-tg <num> [맥]                    (hub 맥) 그 맥·계정 로그인 링크를 텔레그램으로 보내고, 답장한 코드로 다시 로그인"
     echo "  --agent-install                            Install/update the macOS LaunchAgent (recommended on macOS)"
     echo "  --agent-status                             Show LaunchAgent state (launchctl print)"
     echo "  --agent-kick                               Trigger the LaunchAgent now (launchctl kickstart)"
@@ -4568,8 +4612,13 @@ main() {
             ;;
         --relogin-tg)
             shift
-            [[ "${1:-}" =~ ^[0-9]+$ ]] || { echo "Usage: $0 --relogin-tg <num>"; exit 1; }
-            relogin_tg_send "$1"
+            [[ "${1:-}" =~ ^[0-9]+$ ]] || { echo "Usage: $0 --relogin-tg <num> [맥 이름]   (hub 맥에서)"; exit 1; }
+            tg_is_hub || { echo "Error: --relogin-tg 는 hub 맥(.settings.telegram.hub)에서 부른다."; exit 1; }
+            relogin_tg_send "${2:-$(tg_name)}" "$1"
+            ;;
+        --relogin-tg-prepare)
+            shift
+            cmd_relogin_tg_prepare "${1:-}"
             ;;
         --relogin-tg-run)
             shift
