@@ -104,6 +104,7 @@ Next target: Account-3 (cold-warmup — 5h window untouched)
 | `--set-fable-handicap <num> <pct>` | 계정별 **Fable handicap** (0–100). 100 = 그 계정 Fable 을 가장 마지막에 사용 |
 | `--refresh [num...]` | 만료된 백업 토큰을 `claude -p` 로 갱신해 사용량을 다시 볼 수 있게 한다. 지금 쓰는 계정은 제외. 계정마다 Haiku 호출 1번(그 계정의 5h 창이 시작됨). 이미 죽은 토큰은 재로그인 안내 |
 | `--relogin <num>` | **전환하지 않고** 그 계정만 다시 로그인한다 — refresh 가 만료된 계정(`--list` 의 `refresh 만료`)용. 임시 설정 폴더에서 `claude auth login` 을 띄우고(브라우저가 안 열리면 주소를 열어 받은 코드를 붙여 넣는다 — ssh 로 들어와도 된다), 로그인한 계정이 그 번호의 계정일 때만 백업 칸에 저장. 지금 세션들의 로그인은 그대로다 |
+| `--relogin-tg <num>` | 그 계정 로그인 링크를 **텔레그램으로** 보낸다. 폰에서 링크를 열어 로그인하고 나온 코드를 답장하면 그 맥이 저장하고 「✅」로 답한다. `.settings.telegram` 을 켠 맥은 매시 24시간 안에 만료되는 로그인을 스스로 보낸다(아래 「텔레그램으로 다시 로그인」) |
 | `--sync-current` | 현재 계정 백업을 live 키체인/config 로 새로고침 |
 | `--agent-install` | macOS LaunchAgent 설치 (매분 `--tick`) |
 | `--tick` | LaunchAgent 용 1분 tick: ①현재 계정 100% 포화 시 즉시 전환 ②다른 계정의 7d 주간한도가 방금 리셋되면 그 계정으로 즉시 전환 ③매시 한 번 정기 switch-lowest (분은 호스트 이름 해시로 PC 마다 다름, `CCSWITCH_SWEEP_MINUTE=0..59` 로 고정). 그 외엔 no-op |
@@ -298,6 +299,20 @@ rm -rf ~/.claude-switch-backup
 ## 문제 해결
 
 **"accessToken expired; skipping"** — 해당 계정의 OAuth 토큰 만료. ccswitch 는 토큰 refresh 를 직접 수행하지 않습니다. 그 계정으로 한 번 switch 하면 Claude Code 가 다음 호출 시 refresh 합니다. picker 의 `stale` tier 가 정확히 이런 만료 계정을 우선 선택하도록 설계됨.
+
+**텔레그램으로 다시 로그인** — 맥 앞에 앉아 `--relogin` 을 치는 대신 폰으로 끝낸다.
+1. `.settings.telegram` 을 켠 맥은 정기 분(매시 한 번)에 24시간 안에 만료되거나 이미 죽은 로그인(지금 쓰는 계정 제외)을 찾아, 그 맥에서 `claude auth login` 을 tmux 안에 띄워 둔 채 링크를 보낸다(`🔑 [맥 · 번호] 메일`).
+2. 폰에서 링크를 열어 그 계정으로 로그인하고, 나온 코드를 그 메시지에 **답장**한다(기다리는 로그인이 하나뿐이면 그냥 보내도 된다).
+3. 답장을 받는 맥(hub)이 코드를 그 맥의 로그인에 넣고, 그 맥이 토큰 주인을 확인해 저장한 뒤 결과를 답한다. 로그인이 이미 닫혔으면 새 링크를 보낸다. 답이 없으면 12시간 뒤 다시 보낸다.
+
+코드는 그 로그인(PKCE)에만 맞고 한 번 쓰면 끝이라 텔레그램에 남아도 다른 곳에서 못 쓴다. 봇은 설정한 채팅에서 온 글만 받는다. 설정(`sequence.json`):
+```json
+"settings": { "telegram": { "name": "m1", "hub": { "m5": "sglim@m5" },
+                            "tokenVar": "MY_BOT_TOKEN", "chatVar": "MY_CHAT_ID" } }
+```
+- `name`: 이 맥 이름(메시지의 `[m1 · 7]`). 다른 맥은 `{"name": "m5", …}` 만 — `hub` 는 답장을 받는 맥 **하나**에만 둔다(봇 하나에 받는 곳은 하나여야 한다). hub 는 다른 맥에 ssh 로 코드를 넘기므로(`~/.local/bin/ccswitch.sh`) 비밀번호 없는 ssh 가 돼야 한다.
+- 봇 토큰·채팅 ID 는 환경변수에서 읽는다(기본 이름 `CCSWITCH_TELEGRAM_BOT_TOKEN`·`CCSWITCH_TELEGRAM_CHAT_ID`, `tokenVar`·`chatVar` 로 바꿀 수 있음). LaunchAgent 는 셸 환경이 없어서 `~/.envrc` 의 `export` 줄을 읽는다. 값을 다른 파일에 옮겨 적지 않는다.
+- tmux 가 있어야 한다(로그인이 tick 뒤에도 살아 있고, 키체인을 쓸 수 있는 화면 세션 쪽 서버에서 돌아야 해서).
 
 **로그인 만료 (refresh token)** — refresh token 은 **로그인한 때부터 28일로 고정**이고, 갱신(회전)하거나 그 계정을 써도 늘지 않는다. 늘리는 방법은 다시 로그인하는 것뿐이다. 표의 `Login` 칸이 만료까지 남은 시간이다(지금 쓰는 계정은 live 로그인 기준).
 - **만료 24시간 전**: 「Claude Code 로그인 곧 만료」 알림을 한 번 보내고, `--show-usage` 에도 한 줄 남긴다. 다른 계정은 `ccswitch.sh --relogin <번호>`(전환하지 않음), 지금 쓰는 계정은 세션에서 `/login`.
