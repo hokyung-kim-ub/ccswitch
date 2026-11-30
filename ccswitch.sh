@@ -3491,6 +3491,14 @@ tg_send() {
     tg_api sendMessage "${args[@]}" | jq -r '.result.message_id // empty'
 }
 
+# 메시지에 이모지 반응을 단다(바꾼다). 봇이 쓸 수 있는 반응 이모지만 된다(👀 👍 👎 …).
+tg_react() {
+    [[ "${1:-}" =~ ^[0-9]+$ ]] || return 0
+    tg_load || return 1
+    tg_api setMessageReaction --data-urlencode "chat_id=$TG_CHAT" --data-urlencode "message_id=$1" \
+        --data-urlencode "reaction=[{\"type\":\"emoji\",\"emoji\":\"$2\"}]" >/dev/null 2>&1 || true
+}
+
 find_tmux() {
     local t
     for t in "$(command -v tmux 2>/dev/null || true)" "/etc/profiles/per-user/$USER/bin/tmux" \
@@ -3652,7 +3660,7 @@ cmd_relogin_tg_prepare() {
 
 # hub: 맥 이름의 다시 로그인을 띄우고 링크를 텔레그램으로 보낸다. $2 = 번호(없으면 그 맥의 필요한 계정 전부).
 relogin_tg_send() {
-    local name="$1" only="${2:-}" host lines n email org state url
+    local name="$1" only="${2:-}" host lines n email org state url mid
     tg_load || { echo "텔레그램 봇 설정이 없다(.settings.telegram 의 tokenVar·chatVar 변수)." >&2; return 1; }
     host=$(relogin_tg_host "$name")
     if [[ "$name" != "$(tg_name)" && -z "$host" ]]; then
@@ -3662,12 +3670,16 @@ relogin_tg_send() {
     lines=$(relogin_tg_on "$host" --relogin-tg-prepare $only </dev/null 2>/dev/null) || return 1
     while IFS=$'\x1f' read -r n email org state url; do
         [[ "$n" =~ ^[0-9]+$ && -n "$url" ]] || continue
-        if tg_send "🔑 [$name · $n] $email
+        mid=$(tg_send "🔑 [$name · $n] $email
 조직: $org
 $state
 ① 아래 링크를 열어 이 계정으로 로그인해 주세요. 조직을 고르라고 하면 위 조직을 고르세요.
 ② 나온 코드를 복사해 이 메시지에 답장으로 보내 주세요.
-$url" >/dev/null; then
+$url") || true
+        if [[ -n "$mid" ]]; then
+            # 답장이 아닌 코드가 와도 그 링크 메시지에 반응을 달 수 있게 번호를 남긴다.
+            mkdir -p "$BACKUP_DIR/relogin-tg-msg"
+            echo "$mid" > "$BACKUP_DIR/relogin-tg-msg/$name-$n"
             echo "[$(date '+%Y-%m-%d %H:%M:%S')] relogin link → [$name · $n] $email"
         fi
     done <<<"$lines"
@@ -3739,18 +3751,19 @@ relogin_tg_scan() {
 # 답장이 아니어도 기다리는 로그인이 하나뿐이면 그쪽으로 간다. $1 = 오래 기다리기(초).
 relogin_tg_poll() {
     tg_is_hub && tg_load || return 0
-    local off_file="$BACKUP_DIR/telegram-offset" off=0 resp uid chat mid text rtext
+    local off_file="$BACKUP_DIR/telegram-offset" off=0 resp uid chat mid text rmid rtext
     [[ -f "$off_file" ]] && read -r off < "$off_file"
     [[ "$off" =~ ^[0-9]+$ ]] || off=0
     resp=$(tg_api getUpdates --data-urlencode "offset=$(( off + 1 ))" --data-urlencode "timeout=${1:-0}" \
         --data-urlencode 'allowed_updates=["message"]') || return 0
-    while IFS=$'\x1f' read -r uid chat mid text rtext; do
+    while IFS=$'\x1f' read -r uid chat mid text rmid rtext; do
         [[ "$uid" =~ ^[0-9]+$ ]] || continue
         echo "$uid" > "$off_file"
         [[ "$chat" == "$TG_CHAT" ]] || continue
-        relogin_tg_route "$mid" "$text" "$rtext"
+        relogin_tg_route "$mid" "$text" "$rtext" "$rmid"
     done < <(jq -r '.result[]? | [.update_id, .message.chat.id, .message.message_id, (.message.text // ""),
-                    (.message.reply_to_message.text // "")] | map(tostring | gsub("[\u001f\n\r]"; " ")) | join("\u001f")' <<<"$resp" 2>/dev/null)
+                    (.message.reply_to_message.message_id // ""), (.message.reply_to_message.text // "")]
+                    | map(tostring | gsub("[\u001f\n\r]"; " ")) | join("\u001f")' <<<"$resp" 2>/dev/null)
 }
 
 # 이름 → ssh 주소. 이 맥이면 빈 값.
@@ -3771,7 +3784,7 @@ relogin_tg_on() {
 }
 
 relogin_tg_route() {
-    local mid="$1" code text="$2" rtext="$3" name="" n="" host m p hits="" out rc=0
+    local mid="$1" code text="$2" rtext="$3" link="${4:-}" name="" n="" host m p hits="" out rc=0
     code=$(printf '%s' "$text" | tr -d '[:space:]')
     # 코드 꼴(긴 한 덩어리)이 아니면 다른 글이다 — 건드리지 않는다.
     [[ "$code" =~ ^[A-Za-z0-9_#.-]{20,}$ ]] || return 0
@@ -3795,12 +3808,17 @@ relogin_tg_route() {
         tg_send "[$name] 은 이 봇이 모르는 맥입니다." "$mid" >/dev/null || true
         return 0
     fi
+    # 원래 링크 메시지에 반응: 받으면 👀, 저장되면 👍, 안 되면 👎. 답장이 아니면 보낼 때 남긴 번호로.
+    [[ -z "$link" && -f "$BACKUP_DIR/relogin-tg-msg/$name-$n" ]] && read -r link < "$BACKUP_DIR/relogin-tg-msg/$name-$n"
+    tg_react "$link" "👀"
     out=$(printf '%s\n' "$code" | relogin_tg_on "$host" --relogin-tg-code "$n" 2>/dev/null) || rc=$?
     case "$rc" in
-        0)  tg_send "[$name · $n] $out" "$mid" >/dev/null || true
+        0)  if [[ "$out" == "✅"* ]]; then tg_react "$link" "👍"; else tg_react "$link" "👎"; fi
+            tg_send "[$name · $n] $out" "$mid" >/dev/null || true
             echo "[$(date '+%Y-%m-%d %H:%M:%S')] relogin code → [$name · $n] ${out%%$'\n'*}" ;;
         2)  tg_send "[$name · $n] 코드는 넣었는데 결과가 늦습니다 — 잠시 뒤 표(Login 칸)로 확인해 주세요." "$mid" >/dev/null || true ;;
-        *)  tg_send "[$name · $n] 그 로그인은 이미 닫혔습니다 — 새 링크를 보냅니다." "$mid" >/dev/null || true
+        *)  tg_react "$link" "👎"
+            tg_send "[$name · $n] 그 로그인은 이미 닫혔습니다 — 새 링크를 보냅니다." "$mid" >/dev/null || true
             relogin_tg_send "$name" "$n" || true ;;
     esac
 }
