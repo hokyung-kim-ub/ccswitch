@@ -89,14 +89,15 @@ why_acct() {
 # 캐시 추정치는 cold 로 치지 않는다: 지난 5h 창이 끝났다는 것만으로 0 이 되므로 그 뒤에
 # 누가 썼는지 모른다(2026-10-14: 토큰 만료로 추정치 「5h 0」 이던 15번(실제 5h 100%)이
 # cold 로 뽑혀 5h 26%·7d 7% 인 9번을 이겼다).
-# 「사실상 포화」 기준. 5h 는 99% 에서 미리 넘어가 세션이 막히기 전에 옮긴다 —
-# 100% 를 기다리면 이미 멈춘 뒤라 매분 tick 이라도 한동안 막혀 있다(2026-10).
-# 7d 는 100 그대로: 주간 1% 는 5h 1% 보다 훨씬 큰 양이라 미리 버릴 이유가 적다.
+# 「사실상 포화」 기준. 5h 와 7d 모두 99% 에서 미리 넘어가 세션이 막히기 전에 옮긴다 —
+# 100% 를 기다리면 이미 멈춘 뒤라 매분 tick 이라도 한동안 막혀 있다(5h 2026-10).
+# 7d 도 같다: 사용량 API 가 99 를 주는 동안 주간 한도에 먼저 막혀 5분 넘게 멈췄다
+# (2026-11-30 m6: 17번이 14:25:49 부터 막혔는데 tick 은 14:31:07 에야 100 을 봤다). 버리는 건 계정당 1% 안쪽이다.
 # 이 값은 긴급 전환·picker·hysteresis 관문·사유 메시지가 모두 같이 써야 한다 —
 # 한쪽만 99 면 99% 인 현재 계정을 picker 가 다시 골라 그 자리에 머문다.
 # (cache_saturated 는 MTD 과금 회피용이라 실제 100% 기준을 그대로 쓴다.)
 readonly EMERGENCY_FIVE="${CCSWITCH_EMERGENCY_FIVE:-99}"
-readonly EMERGENCY_SEVEN="${CCSWITCH_EMERGENCY_SEVEN:-100}"
+readonly EMERGENCY_SEVEN="${CCSWITCH_EMERGENCY_SEVEN:-99}"
 # 전부 포화라 긴급 전환이 지금 계정에 머물렀으면, 이만큼은 매분 전 계정 조회를 다시 하지 않는다.
 readonly EMERGENCY_HOLD_SECONDS=600
 
@@ -209,7 +210,7 @@ note_used_without_five_hour() {
 # 방금 리셋된 0 짜리에게 졌다). 그래서 점수가 아니라 tier 로 올린다.
 # cold 보다 아래에 두는 이유: 5h 클럭을 시작해 두는 투자가 한 번은 먼저다.
 # 7d 상한은 100(= 포화 전까지) — 이 판정은 picker 의 「포화 아님」 분기 안에서만
-# 돌므로 5h 99%·7d 100% 는 is_saturated 가 따로 거른다. 예전 기본 90 은 리셋 8분
+# 돌므로 5h·7d 99% 는 is_saturated 가 따로 거른다. 예전 기본 90 은 리셋 8분
 # 전 7d 91%·5h 29% 인 계정을 빼서, 남은 9% 를 버리고 다른 계정에 머물렀다(2026-11-03).
 readonly EXPIRING_MAX_HOURS="${CCSWITCH_EXPIRING_MAX_HOURS:-24}"
 readonly EXPIRING_MAX_SEVEN="${CCSWITCH_EXPIRING_MAX_SEVEN:-100}"
